@@ -24,7 +24,7 @@ auditable set of controls that should sit between the model and Db2 for i:
 | Qualified names required | Tables must be written as `LIBRARY.TABLE` unless `allowUnqualified` is enabled |
 | Row limit | 100 rows by default, hard cap enforced with `Statement.setMaxRows` |
 | Query timeout | 15 seconds by default |
-| Column masking | Columns matching patterns such as `*EMAIL*`, `*PHONE*`, `*SALARY*`, `*PESEL*` are returned as `***`, also when renamed or wrapped in a function |
+| Column masking | Columns matching patterns such as `*EMAIL*`, `*PHONE*`, `*SALARY*`, `*PESEL*` are returned as `***`, also when renamed or wrapped in a function, renamed inside a subquery, CTE or view, or combined through `UNION`; result columns of unknown origin are masked too |
 | Read-only connection | Demo connections use an H2 user with `SELECT` only; IBM i connections use JT400 `access=read only` |
 | Audit log | One JSON line per tool call (outcome, SQL, rows, duration) to stderr or a file |
 | Named queries | Curated SQL tools in YAML with typed parameters bound via `PreparedStatement` |
@@ -108,6 +108,7 @@ src/main/java/dev/ibmi/mcp/
   Main.java             CLI entry point (serve, --demo, --check-config)
   McpStdioServer.java   MCP tools over stdio (official MCP Java SDK)
   QueryService.java     allowlist, limits, masking, audit
+  ColumnLineage.java    lineage analysis behind fail-safe masking
   SqlGuard.java         lexical read-only SQL guard
   NamedQueries.java     YAML named queries with bound parameters
   Database.java         demo H2 database and IBM i (JT400) connections
