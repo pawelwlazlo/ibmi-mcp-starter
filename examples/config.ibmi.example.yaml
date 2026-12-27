@@ -1,0 +1,10 @@
+# Example configuration for a real IBM i. Copy and adjust; credentials stay in environment variables.
+mode: ibmi
+allowedLibraries: [MYLIB]
+maxRows: 100
+queryTimeoutSeconds: 15
+auditFile: audit.jsonl
+namedQueries: named-queries.example.yaml
+ibmi:
+  host: ibmi.example.internal
+  defaultLibrary: MYLIB

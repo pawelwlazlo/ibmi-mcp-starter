@@ -1,0 +1,12 @@
+queries:
+  - name: orders_by_status
+    description: Orders with the given status, newest first.
+    sql: |
+      SELECT ORDER_ID, CUSTOMER_ID, ORDER_DATE, STATUS, TOTAL_AMOUNT
+      FROM MYLIB.ORDERS
+      WHERE STATUS = :status
+      ORDER BY ORDER_DATE DESC
+    parameters:
+      - name: status
+        type: string
+        description: Order status code
