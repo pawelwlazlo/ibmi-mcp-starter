@@ -1,0 +1,13 @@
+.gradle/
+build/
+out/
+*.log
+audit*.jsonl
+.env
+.env.*
+!.env.example
+config/local*.yaml
+.idea/
+*.iml
+.vscode/
+.DS_Store

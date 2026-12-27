@@ -1,0 +1,47 @@
+# Named SQL tools for the synthetic demo database.
+# Each entry becomes its own MCP tool. Parameters use :name placeholders and are bound
+# with a PreparedStatement, never concatenated into the SQL text.
+queries:
+  - name: orders_by_status
+    description: Orders with the given status (OPEN, SHIPPED, INVOICED, CANCELLED), newest first.
+    sql: |
+      SELECT ORDER_ID, CUSTOMER_NAME, CITY, ORDER_DATE, STATUS, TOTAL_AMOUNT
+      FROM DEMOAPP.ORDER_SUMMARY
+      WHERE STATUS = :status
+      ORDER BY ORDER_DATE DESC
+    parameters:
+      - name: status
+        type: string
+        description: Order status
+
+  - name: top_customers
+    description: Customers ranked by revenue from orders placed on or after a given date.
+    sql: |
+      SELECT c.CUSTOMER_ID, c.NAME, c.COUNTRY,
+             COUNT(o.ORDER_ID) AS ORDER_COUNT,
+             SUM(o.TOTAL_AMOUNT) AS REVENUE
+      FROM DEMOAPP.CUSTOMERS c
+      JOIN DEMOAPP.ORDERS o ON o.CUSTOMER_ID = c.CUSTOMER_ID
+      WHERE o.ORDER_DATE >= :since AND o.STATUS <> 'CANCELLED'
+      GROUP BY c.CUSTOMER_ID, c.NAME, c.COUNTRY
+      ORDER BY REVENUE DESC
+      FETCH FIRST :limit ROWS ONLY
+    parameters:
+      - name: since
+        type: date
+        description: Earliest order date
+      - name: limit
+        type: integer
+        description: Number of customers to return
+
+  - name: product_stock
+    description: Products in a category with stock level and unit price.
+    sql: |
+      SELECT SKU, NAME, UNIT_PRICE, STOCK_QTY
+      FROM DEMOAPP.PRODUCTS
+      WHERE CATEGORY = :category
+      ORDER BY NAME
+    parameters:
+      - name: category
+        type: string
+        description: Lifting, Lashing, Hardware or Safety
