@@ -19,8 +19,12 @@
    collected and must be in the allowlist and not blocked. System schemas are always blocked.
    Tables must be qualified unless `allowUnqualified` is enabled.
 5. **Resource limits.** Row limit (`setMaxRows`) and query timeout.
-6. **Column masking.** Configured column name patterns are replaced with `***` in results, including
-   when the column is renamed with `AS` or wrapped in a function in the outer select list.
+6. **Column masking.** Configured column name patterns are replaced with `***` in results. Masking is
+   based on column lineage (`ColumnLineage`): every result column is traced back through renames,
+   expressions, derived tables, common table expressions, set operations, table column lists and
+   views to the base columns it is computed from, and it is masked when any of those source columns
+   matches a pattern. Result columns whose origin cannot be determined are masked as well
+   (fail-safe).
 7. **Audit log.** Every tool call writes a JSON line with timestamp, tool, outcome (`ok`, `rejected`,
    `error`, `timeout`, `not_found`), SQL, row count and duration.
 8. **Secrets.** IBM i credentials come only from environment variables and are never logged; the
@@ -30,9 +34,20 @@
 
 - The guard is lexical, not a full Db2 parser. It is intentionally strict and may reject some valid
   read-only queries (for example queries containing comments).
-- Masking works on column names and the outer select list. A masked value derived inside a subquery or
-  CTE and exposed under a different name in the outer query is not detected. Do not rely on masking as
-  the only protection for highly sensitive columns; restrict them with column-level authority or views.
+- Masking hides values in the result, not the fact that a sensitive column exists. Filters, join
+  conditions and `ORDER BY` on a masked column can still reveal information about its values
+  (for example by probing `WHERE EMAIL LIKE 'a%'` or by the order of returned rows). Use named
+  queries for routine questions and restrict highly sensitive columns with column-level authority.
+- View lineage depends on reading the view definition from the catalog (H2 `INFORMATION_SCHEMA.VIEWS`
+  in demo mode, `QSYS2.SYSVIEWS` on IBM i). If the definition cannot be read or parsed, every column
+  read from that view is masked.
+- Table functions, `UNNEST` and other sources whose output columns are not known are treated as
+  unknown origin, so their result columns are masked.
+- If a statement cannot be analyzed or its analyzed output shape does not match the JDBC result,
+  every result column is masked. The analyzer is token-based, like the guard, and intentionally
+  conservative; unusual but valid syntax may therefore mask more than strictly necessary.
+- Masking is defence in depth. Do not rely on it as the only protection for highly sensitive
+  columns; restrict them with column-level authority or views.
 - Library detection relies on qualified table names. With `allowUnqualified` enabled, unqualified
   tables resolve through the connection's library list, so keep that list limited to allowed libraries.
 - Queries can still read large amounts of allowed data within the row limit; use named queries for

@@ -57,6 +57,11 @@ SELECT o.ORDER_ID, c.NAME AS CUSTOMER_NAME, c.CITY, o.ORDER_DATE, o.STATUS, o.TO
 FROM DEMOAPP.ORDERS o
 JOIN DEMOAPP.CUSTOMERS c ON c.CUSTOMER_ID = o.CUSTOMER_ID;
 
+-- View that renames sensitive columns, to demonstrate lineage-based masking.
+CREATE VIEW DEMOAPP.CUSTOMER_CONTACTS AS
+SELECT CUSTOMER_ID, NAME, EMAIL AS CONTACT, PHONE AS TEL
+FROM DEMOAPP.CUSTOMERS;
+
 INSERT INTO DEMOAPP.CUSTOMERS VALUES
  (1, 'Wisla Logistics Sp. z o.o.', 'Krakow',   'PL', 'orders@wisla-logistics.example.com', '+48 555 010 001', 50000.00, DATE '2024-01-15'),
  (2, 'Baltic Tools AB',            'Malmo',    'SE', 'purchasing@baltic-tools.example.com', '+46 555 010 002', 80000.00, DATE '2024-02-03'),

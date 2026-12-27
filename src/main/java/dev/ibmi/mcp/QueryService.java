@@ -246,7 +246,7 @@ public final class QueryService {
             }
             try (ResultSet rs = ps.executeQuery()) {
                 currentSql.set(sql);
-                Map<String, Object> result = readResult(rs, maxRows);
+                Map<String, Object> result = readResult(c, rs, maxRows, sql);
                 int rows = ((List<?>) result.get("rows")).size();
                 audit.write(tool, "ok", auditSql, rows, (Boolean) result.get("truncated"), ms(start), null);
                 return result;
@@ -261,24 +261,31 @@ public final class QueryService {
         }
     }
 
-    private Map<String, Object> readResult(ResultSet rs, int maxRows) throws SQLException {
+    private Map<String, Object> readResult(Connection c, ResultSet rs, int maxRows, String sql) throws SQLException {
         ResultSetMetaData md = rs.getMetaData();
         int n = md.getColumnCount();
-        List<String> selectItems = selectItems(currentSql.get());
         List<String> columns = new ArrayList<>();
-        boolean[] masked = new boolean[n];
-        List<String> maskedColumns = new ArrayList<>();
+        List<String> baseNames = new ArrayList<>();
         for (int i = 1; i <= n; i++) {
             String label = md.getColumnLabel(i);
             if (label == null || label.isBlank()) {
                 label = md.getColumnName(i);
             }
             columns.add(label);
-            String base = md.getColumnName(i);
-            masked[i - 1] = isMasked(label) || (base != null && isMasked(base))
-                    || (i - 1 < selectItems.size() && referencesMaskedColumn(selectItems.get(i - 1)));
-            if (masked[i - 1]) {
-                maskedColumns.add(label);
+            baseNames.add(md.getColumnName(i));
+        }
+        boolean[] masked = ColumnLineage.maskedColumns(c, db.mode(), sql, columns, baseNames, this::isMasked);
+        // Defence in depth: identifiers of the outer select list that match a pattern still mask.
+        List<String> selectItems = selectItems(sql);
+        if (selectItems.size() == n) {
+            for (int i = 0; i < n; i++) {
+                masked[i] = masked[i] || referencesMaskedColumn(selectItems.get(i));
+            }
+        }
+        List<String> maskedColumns = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            if (masked[i]) {
+                maskedColumns.add(columns.get(i));
             }
         }
         List<List<Object>> rows = new ArrayList<>();
