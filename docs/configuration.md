@@ -13,7 +13,7 @@ Configuration comes from environment variables, optionally from a YAML file refe
 | `IBMI_MCP_ALLOW_UNQUALIFIED` | `allowUnqualified` | `false` | Allow queries whose tables are not qualified with a library |
 | `IBMI_MCP_MAX_ROWS` | `maxRows` | `100` | Maximum rows returned per query (1-10000) |
 | `IBMI_MCP_QUERY_TIMEOUT_SECONDS` | `queryTimeoutSeconds` | `15` | JDBC query timeout (1-600) |
-| `IBMI_MCP_MASK_COLUMNS` | `maskColumns` | `*PASSWORD*`, `*PASSWD*`, `*SECRET*`, `*TOKEN*`, `*PESEL*`, `*SSN*`, `*NATIONAL_ID*`, `*CREDIT_CARD*`, `*CARD_NUMBER*`, `*IBAN*`, `*SALARY*`, `*EMAIL*`, `*PHONE*` | Column name globs (`*`, `?`) whose values are replaced with `***` |
+| `IBMI_MCP_MASK_COLUMNS` | `maskColumns` | `*PASSWORD*`, `*PASSWD*`, `*SECRET*`, `*TOKEN*`, `*PESEL*`, `*SSN*`, `*NATIONAL_ID*`, `*CREDIT_CARD*`, `*CARD_NUMBER*`, `*IBAN*`, `*SALARY*`, `*EMAIL*`, `*PHONE*` | Column name globs (`*`, `?`) whose values are replaced with `***`. Masked columns may be returned (as `***`) but queries that use them in filters, joins, grouping, ordering, window specifications or duplicate elimination are rejected |
 | `IBMI_MCP_AUDIT_FILE` | `auditFile` | stderr | Append-only JSON-lines audit file |
 | `IBMI_MCP_NAMED_QUERIES` | `namedQueries` | bundled demo queries in demo mode | YAML file with named queries |
 | `IBMI_HOST` | `ibmi.host` | none | IBM i host name or IP (required in `ibmi` mode) |

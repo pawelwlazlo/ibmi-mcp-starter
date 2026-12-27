@@ -68,6 +68,8 @@ final class ColumnLineage {
     private static final class Scope {
         final List<Source> sources = new ArrayList<>();
         final Scope parent;
+        /** Output columns of the enclosing query, used to resolve aliases of derived tables lazily. */
+        List<Col> outputs;
 
         Scope(Scope parent) {
             this.parent = parent;
@@ -118,9 +120,47 @@ final class ColumnLineage {
             "DATALINK", "NCHAR", "NVARCHAR", "NCLOB", "PRECISION", "VARYING", "LARGE", "OBJECT");
 
     private final Catalog catalog;
+    /** Predicate deciding whether a base column name is masked; null disables the inference check. */
+    private final Predicate<String> maskedName;
+    /** Set when a masked (or unknown-origin) column influences rows, order or duplicates without being output. */
+    private String inference;
 
     private ColumnLineage(Catalog catalog) {
+        this(catalog, null);
+    }
+
+    private ColumnLineage(Catalog catalog, Predicate<String> maskedName) {
         this.catalog = catalog;
+        this.maskedName = maskedName;
+    }
+
+    /**
+     * Checks whether a statement can reveal values of masked columns through constructs that do not
+     * return them: {@code WHERE}, {@code HAVING}, {@code QUALIFY}, {@code JOIN} conditions,
+     * {@code GROUP BY}, {@code ORDER BY}, window specifications, duplicate elimination and the same
+     * constructs inside subqueries, CTEs and views.
+     *
+     * @return a short reason when the statement must be rejected, otherwise {@code null}. Fails safe:
+     *     a statement that cannot be analyzed is rejected.
+     */
+    static String inferenceViolation(Connection c, ServerConfig.Mode mode, String sql, Predicate<String> maskedName) {
+        ColumnLineage a = new ColumnLineage(new Catalog(c, mode), maskedName);
+        try {
+            a.statement(sql);
+        } catch (RuntimeException e) {
+            return "the statement could not be analyzed for masked columns";
+        }
+        return a.inference;
+    }
+
+    private void flag(String reason) {
+        if (maskedName != null && inference == null) {
+            inference = reason;
+        }
+    }
+
+    private boolean sensitive(Lin lin) {
+        return maskedName != null && isSensitive(lin, maskedName);
     }
 
     /**
@@ -381,9 +421,21 @@ final class ColumnLineage {
     private final class P {
         final List<T> t;
         int i;
+        /** Scope of the enclosing query for correlated subqueries, or null. */
+        final Scope outer;
+        /** Output columns that ORDER BY after a set operation refers to. */
+        List<Col> orderContext;
+        /** ORDER BY keys of a set-operation operand, re-checked against the combined result. */
+        final List<Object[]> deferredOrder = new ArrayList<>();
+        final Set<String> namedWindowRefs = new HashSet<>();
 
         P(List<T> t) {
+            this(t, null);
+        }
+
+        P(List<T> t, Scope outer) {
             this.t = t;
+            this.outer = outer;
         }
 
         boolean end() {
@@ -476,15 +528,78 @@ final class ColumnLineage {
                 }
             }
             Rel left = queryTerm(env, depth);
+            boolean setOp = false;
             while (peek().w("UNION") || peek().w("EXCEPT") || peek().w("INTERSECT")) {
                 String op = next().v.toUpperCase(Locale.ROOT);
-                acceptWord("ALL");
+                boolean all = acceptWord("ALL");
                 acceptWord("DISTINCT");
+                List<Col> savedContext = orderContext;
+                orderContext = left.known() ? left.cols() : List.of();
                 Rel right = queryTerm(env, depth);
+                orderContext = savedContext;
                 left = op.equals("EXCEPT") ? left : combine(left, right);
+                Rel compared = op.equals("EXCEPT") ? combine(left, right) : left;
                 if (op.equals("EXCEPT") && !left.known()) {
                     left = Rel.UNKNOWN;
                 }
+                setOp = true;
+                recheckDeferredOrder(left);
+                // UNION (distinct), INTERSECT and EXCEPT compare values, including masked ones.
+                if (maskedName != null && !(op.equals("UNION") && all)) {
+                    if (!compared.known()) {
+                        flag(op + " compares values of unknown origin");
+                    } else {
+                        for (Col c : compared.cols()) {
+                            if (sensitive(c.lin())) {
+                                flag(op + (op.equals("UNION") ? "" : "") + " compares masked values");
+                            }
+                        }
+                    }
+                }
+            }
+            if (setOp) {
+                orderContext = left.known() ? left.cols() : List.of();
+                // ORDER BY / FETCH after the set operation belong to the combined result.
+                int d = 0;
+                while (!end()) {
+                    T x = peek();
+                    if (x.sym("(")) {
+                        d++;
+                    } else if (x.sym(")")) {
+                        if (d == 0) {
+                            break;
+                        }
+                        d--;
+                    } else if (d == 0 && x.w("ORDER")) {
+                        i++;
+                        acceptWord("BY");
+                        List<T> keys = new ArrayList<>();
+                        int kd = 0;
+                        while (!end()) {
+                            T y = peek();
+                            if (y.sym("(")) {
+                                kd++;
+                            } else if (y.sym(")")) {
+                                if (kd == 0) {
+                                    break;
+                                }
+                                kd--;
+                            } else if (kd == 0 && y.k() == K.WORD && Set.of("FETCH", "LIMIT", "OFFSET", "FOR", "UNION",
+                                    "EXCEPT", "INTERSECT").contains(y.v.toUpperCase(Locale.ROOT))) {
+                                break;
+                            }
+                            keys.add(y);
+                            i++;
+                        }
+                        if (maskedName != null) {
+                            Scope empty = new Scope(outer);
+                            checkKeyList(keys, empty, env, orderContext, "ORDER BY");
+                        }
+                        continue;
+                    }
+                    i++;
+                }
+                orderContext = null;
             }
             return left;
         }
@@ -590,7 +705,7 @@ final class ColumnLineage {
         Rel select(Map<String, Rel> ctes, int depth) {
             i++; // SELECT
             acceptWord("ALL");
-            acceptWord("DISTINCT");
+            boolean distinctSeen = acceptWord("DISTINCT");
             // select list
             List<int[]> items = new ArrayList<>();
             int start = i;
@@ -616,16 +731,15 @@ final class ColumnLineage {
             }
             items.add(new int[] {start, i});
 
-            Scope scope = new Scope(null);
+            Scope scope = new Scope(outer);
             boolean sawFrom = false;
+            boolean distinct = distinctSeen;
             if (acceptWord("FROM")) {
                 sawFrom = true;
                 fromClause(scope, ctes, depth);
             }
-            // The rest of the SELECT (WHERE, GROUP BY, HAVING, ORDER BY, FETCH ...) does not produce
-            // output values, except subqueries that could appear... they only filter. Skip balanced.
-            skipToQueryEnd();
-
+            // Output columns, computed before the remaining clauses because ORDER BY and GROUP BY
+            // may refer to select-list aliases or ordinal positions.
             List<Col> out = new ArrayList<>();
             for (int[] it : items) {
                 List<T> item = t.subList(it[0], it[1]);
@@ -665,6 +779,23 @@ final class ColumnLineage {
                 Lin lin = exprLin(item, scope, ctes);
                 out.add(new Col(outputName(item), lin));
             }
+            scope.outputs = out;
+
+            if (maskedName != null) {
+                if (distinct) {
+                    for (Col c : out) {
+                        if (sensitive(c.lin())) {
+                            flag("SELECT DISTINCT eliminates duplicates by masked values");
+                        }
+                    }
+                }
+                for (int[] it : items) {
+                    checkSelectItemConstructs(t.subList(it[0], it[1]), scope, ctes);
+                }
+                checkClauses(scope, ctes, out, depth);
+            } else {
+                skipToQueryEnd();
+            }
             return new Rel(out);
         }
 
@@ -689,6 +820,7 @@ final class ColumnLineage {
         void fromClause(Scope scope, Map<String, Rel> ctes, int depth) {
             tableRef(scope, ctes, depth);
             while (true) {
+                boolean naturalJoin = false;
                 if (acceptSym(",")) {
                     acceptWord("LATERAL");
                     tableRef(scope, ctes, depth);
@@ -697,6 +829,9 @@ final class ColumnLineage {
                 boolean join = false;
                 if (peek().w("JOIN")) {
                     join = true;
+                } else if (peek().w("NATURAL")) {
+                    join = true;
+                    naturalJoin = true;
                 } else if ((peek().w("INNER") || peek().w("LEFT") || peek().w("RIGHT") || peek().w("FULL")
                         || peek().w("CROSS") || peek().w("OUTER") || peek().w("EXCEPTION"))
                         && (peek(1).w("JOIN") || peek(1).w("OUTER") || peek(1).w("EXCEPTION"))) {
@@ -713,6 +848,7 @@ final class ColumnLineage {
                 tableRef(scope, ctes, depth);
                 // join condition
                 if (acceptWord("ON")) {
+                    int start = i;
                     int d = 0;
                     while (!end()) {
                         T x = peek();
@@ -720,23 +856,34 @@ final class ColumnLineage {
                             d++;
                         } else if (x.sym(")")) {
                             if (d == 0) {
-                                return;
+                                break;
                             }
                             d--;
                         } else if (d == 0 && (x.sym(",") || x.w("JOIN") || x.w("INNER") || x.w("LEFT")
-                                || x.w("RIGHT") || x.w("FULL") || x.w("CROSS") || x.w("WHERE") || x.w("GROUP")
-                                || x.w("HAVING") || x.w("ORDER") || x.w("UNION") || x.w("EXCEPT")
+                                || x.w("RIGHT") || x.w("FULL") || x.w("CROSS") || x.w("NATURAL") || x.w("WHERE")
+                                || x.w("GROUP") || x.w("HAVING") || x.w("ORDER") || x.w("UNION") || x.w("EXCEPT")
                                 || x.w("INTERSECT") || x.w("FETCH") || x.w("LIMIT") || x.w("OFFSET"))) {
                             break;
                         }
                         i++;
                     }
+                    if (maskedName != null && sensitive(exprLin(t.subList(start, i), scope, ctes))) {
+                        flag("a JOIN condition uses a masked column");
+                    }
+                    if (d == 0 && !end() && peek().sym(")")) {
+                        return;
+                    }
                 } else if (acceptWord("USING")) {
                     expectSym("(");
                     while (!peek().sym(")")) {
-                        i++;
+                        T x = next();
+                        if (maskedName != null && x.id() && sensitive(resolve(scope, null, x.name()))) {
+                            flag("JOIN USING uses a masked column");
+                        }
                     }
                     expectSym(")");
+                } else if (naturalJoin && maskedName != null) {
+                    checkNaturalJoin(scope);
                 }
             }
         }
@@ -817,6 +964,290 @@ final class ColumnLineage {
                 rel = baseRelation(schema, table);
             }
             scope.sources.add(new Source(qualifier.toUpperCase(Locale.ROOT), rename(rel, colNames)));
+        }
+
+
+        // ------------------------------------------------------------ inference checks
+
+        @SuppressWarnings("unchecked")
+        void recheckDeferredOrder(Rel combined) {
+            for (Object[] d : deferredOrder) {
+                List<Col> ctx = combined.known() ? combined.cols() : List.of();
+                checkKeyList((List<T>) d[0], (Scope) d[1], (Map<String, Rel>) d[2], ctx, "ORDER BY");
+            }
+            deferredOrder.clear();
+        }
+
+        private static final Set<String> CLAUSE_START = Set.of(
+                "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "UNION", "EXCEPT", "INTERSECT",
+                "FETCH", "LIMIT", "OFFSET", "FOR");
+
+        boolean atClauseBoundary() {
+            T x = peek();
+            return x.k() == K.WORD && CLAUSE_START.contains(x.v.toUpperCase(Locale.ROOT));
+        }
+
+        /** Collects tokens of the current clause until the next clause keyword at depth 0 or the query end. */
+        List<T> clauseTokens() {
+            int start = i;
+            int d = 0;
+            while (!end()) {
+                T x = peek();
+                if (x.sym("(")) {
+                    d++;
+                } else if (x.sym(")")) {
+                    if (d == 0) {
+                        break;
+                    }
+                    d--;
+                } else if (d == 0 && atClauseBoundary()) {
+                    break;
+                }
+                i++;
+            }
+            return t.subList(start, i);
+        }
+
+        /** Consumes the rest of this query block like {@link #skipToQueryEnd}, checking each clause. */
+        void checkClauses(Scope scope, Map<String, Rel> ctes, List<Col> out, int depth) {
+            int d = 0;
+            while (!end()) {
+                T x = peek();
+                if (x.sym("(")) {
+                    d++;
+                    i++;
+                    continue;
+                } else if (x.sym(")")) {
+                    if (d == 0) {
+                        return;
+                    }
+                    d--;
+                    i++;
+                    continue;
+                }
+                if (d == 0 && x.k() == K.WORD) {
+                    String w = x.v.toUpperCase(Locale.ROOT);
+                    if (w.equals("UNION") || w.equals("EXCEPT") || w.equals("INTERSECT")) {
+                        return;
+                    }
+                    if (w.equals("WHERE") || w.equals("HAVING") || w.equals("QUALIFY")) {
+                        i++;
+                        List<T> e = clauseTokens();
+                        if (sensitive(exprLin(e, scope, ctes))) {
+                            flag(w + " uses a masked column");
+                        }
+                        continue;
+                    }
+                    if (w.equals("GROUP")) {
+                        i++;
+                        acceptWord("BY");
+                        checkKeyList(clauseTokens(), scope, ctes, out, "GROUP BY");
+                        continue;
+                    }
+                    if (w.equals("ORDER")) {
+                        i++;
+                        acceptWord("BY");
+                        List<T> keys = clauseTokens();
+                        List<Col> ctx = orderContext != null ? orderContext : out;
+                        checkKeyList(keys, scope, ctes, ctx, "ORDER BY");
+                        if (orderContext != null) {
+                            deferredOrder.add(new Object[] {keys, scope, ctes});
+                        }
+                        continue;
+                    }
+                    if (w.equals("WINDOW")) {
+                        i++;
+                        List<T> e = clauseTokens();
+                        if (sensitive(exprLin(e, scope, ctes))) {
+                            flag("a WINDOW specification uses a masked column");
+                        }
+                        continue;
+                    }
+                }
+                i++;
+            }
+        }
+
+        /** Splits a key list on top-level commas and checks every key, resolving ordinals and aliases. */
+        void checkKeyList(List<T> e, Scope scope, Map<String, Rel> ctes, List<Col> out, String clause) {
+            int start = 0;
+            int d = 0;
+            for (int k = 0; k <= e.size(); k++) {
+                if (k < e.size()) {
+                    T x = e.get(k);
+                    if (x.sym("(")) {
+                        d++;
+                    } else if (x.sym(")")) {
+                        d--;
+                    }
+                    if (!(d == 0 && x.sym(","))) {
+                        continue;
+                    }
+                }
+                checkKey(e.subList(start, k), scope, ctes, out, clause);
+                start = k + 1;
+            }
+        }
+
+        void checkKey(List<T> key, Scope scope, Map<String, Rel> ctes, List<Col> out, String clause) {
+            List<T> k = new ArrayList<>(key);
+            // Drop ordering options.
+            while (!k.isEmpty()) {
+                T last = k.get(k.size() - 1);
+                if (last.w("ASC") || last.w("DESC") || last.w("NULLS") || last.w("FIRST") || last.w("LAST")) {
+                    k.remove(k.size() - 1);
+                } else {
+                    break;
+                }
+            }
+            if (k.isEmpty()) {
+                return;
+            }
+            if (k.size() == 1 && k.get(0).k() == K.NUM && k.get(0).v.matches("[0-9]+")) {
+                int pos = Integer.parseInt(k.get(0).v());
+                if (pos < 1 || pos > out.size()) {
+                    flag(clause + " uses an ordinal position that cannot be resolved");
+                } else if (sensitive(out.get(pos - 1).lin())) {
+                    flag(clause + " uses a masked column by ordinal position");
+                }
+                return;
+            }
+            if (k.size() == 1 && k.get(0).id()) {
+                String n = k.get(0).name();
+                for (Col c : out) {
+                    if (c.name() != null && c.name().equalsIgnoreCase(n) && sensitive(c.lin())) {
+                        flag(clause + " uses an alias of a masked column");
+                    }
+                }
+            }
+            if (sensitive(exprLin(k, scope, ctes))) {
+                flag(clause + " uses a masked column");
+            }
+        }
+
+        /** Checks window specifications, aggregate ORDER BY / DISTINCT and nested queries in a select item. */
+        void checkSelectItemConstructs(List<T> item, Scope scope, Map<String, Rel> ctes) {
+            for (int k = 0; k < item.size(); k++) {
+                T x = item.get(k);
+                if (x.sym("(") && k + 1 < item.size() && (item.get(k + 1).w("SELECT") || item.get(k + 1).w("WITH"))) {
+                    int d = 0;
+                    int close = -1;
+                    for (int j = k; j < item.size(); j++) {
+                        if (item.get(j).sym("(")) {
+                            d++;
+                        } else if (item.get(j).sym(")")) {
+                            d--;
+                            if (d == 0) {
+                                close = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (close < 0) {
+                        flag("a subquery could not be analyzed");
+                        return;
+                    }
+                    try {
+                        P p = new P(new ArrayList<>(item.subList(k + 1, close)), scope);
+                        p.queryExpression(ctes, 1);
+                    } catch (RuntimeException ex) {
+                        flag("a subquery could not be analyzed");
+                    }
+                    k = close;
+                    continue;
+                }
+                if (x.w("OVER") && k + 1 < item.size()) {
+                    if (item.get(k + 1).sym("(")) {
+                        int d = 0;
+                        int close = k + 1;
+                        for (int j = k + 1; j < item.size(); j++) {
+                            if (item.get(j).sym("(")) {
+                                d++;
+                            } else if (item.get(j).sym(")")) {
+                                d--;
+                                if (d == 0) {
+                                    close = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if (sensitive(exprLin(item.subList(k + 2, close), scope, ctes))) {
+                            flag("a window specification uses a masked column");
+                        }
+                        k = close;
+                    } else if (item.get(k + 1).id()) {
+                        // Named window: its definition is checked in the WINDOW clause; be conservative
+                        // only if the name cannot be found there. Checked separately below.
+                        namedWindowRefs.add(item.get(k + 1).name());
+                    }
+                    continue;
+                }
+                if (x.w("DISTINCT") && k > 0 && item.get(k - 1).sym("(")) {
+                    // aggregate DISTINCT: compare argument values
+                    int d = 0;
+                    int end = item.size();
+                    for (int j = k + 1; j < item.size(); j++) {
+                        T y = item.get(j);
+                        if (y.sym("(")) {
+                            d++;
+                        } else if (y.sym(")")) {
+                            if (d == 0) {
+                                end = j;
+                                break;
+                            }
+                            d--;
+                        }
+                    }
+                    if (sensitive(exprLin(item.subList(k + 1, end), scope, ctes))) {
+                        flag("DISTINCT inside an aggregate compares masked values");
+                    }
+                }
+                if (x.w("FILTER") && k + 1 < item.size() && item.get(k + 1).sym("(")) {
+                    int d = 0;
+                    int close = item.size();
+                    for (int j = k + 1; j < item.size(); j++) {
+                        if (item.get(j).sym("(")) {
+                            d++;
+                        } else if (item.get(j).sym(")")) {
+                            d--;
+                            if (d == 0) {
+                                close = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (sensitive(exprLin(item.subList(k + 2, close), scope, ctes))) {
+                        flag("an aggregate FILTER uses a masked column");
+                    }
+                }
+            }
+        }
+
+        void checkNaturalJoin(Scope scope) {
+            if (scope.sources.size() < 2) {
+                flag("a NATURAL JOIN could not be analyzed");
+                return;
+            }
+            Source right = scope.sources.get(scope.sources.size() - 1);
+            if (!right.rel().known()) {
+                flag("a NATURAL JOIN could not be analyzed");
+                return;
+            }
+            for (int s = 0; s < scope.sources.size() - 1; s++) {
+                Rel left = scope.sources.get(s).rel();
+                if (!left.known()) {
+                    flag("a NATURAL JOIN could not be analyzed");
+                    return;
+                }
+                for (Col a : left.cols()) {
+                    for (Col b : right.rel().cols()) {
+                        if (a.name() != null && a.name().equalsIgnoreCase(b.name())
+                                && (sensitive(a.lin()) || sensitive(b.lin()))) {
+                            flag("a NATURAL JOIN uses a masked column");
+                        }
+                    }
+                }
+            }
         }
 
         /** Optional correlation name, with or without AS. Returns null when absent. */
@@ -937,12 +1368,18 @@ final class ColumnLineage {
                         }
                         P p = new P(new ArrayList<>(vt.subList(start, vt.size())));
                         rel = p.queryExpression(new HashMap<>(), 0);
+                        if (!p.end()) {
+                            rel = Rel.UNKNOWN;
+                        }
                     } catch (RuntimeException e) {
                         rel = Rel.UNKNOWN;
                     }
                 }
             } finally {
                 catalog.resolving.remove(key);
+            }
+            if (!rel.known()) {
+                flag("the definition of view " + key + " cannot be read or analyzed");
             }
             catalog.views.put(key, rel);
             return rel;
@@ -1000,7 +1437,7 @@ final class ColumnLineage {
                 }
                 Rel sub;
                 try {
-                    P p = new P(new ArrayList<>(e.subList(k + 1, close)));
+                    P p = new P(new ArrayList<>(e.subList(k + 1, close)), scope);
                     sub = p.queryExpression(ctes, 1);
                 } catch (RuntimeException ex) {
                     sub = Rel.UNKNOWN;

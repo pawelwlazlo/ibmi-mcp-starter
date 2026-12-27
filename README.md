@@ -25,6 +25,7 @@ auditable set of controls that should sit between the model and Db2 for i:
 | Row limit | 100 rows by default, hard cap enforced with `Statement.setMaxRows` |
 | Query timeout | 15 seconds by default |
 | Column masking | Columns matching patterns such as `*EMAIL*`, `*PHONE*`, `*SALARY*`, `*PESEL*` are returned as `***`, also when renamed or wrapped in a function, renamed inside a subquery, CTE or view, or combined through `UNION`; result columns of unknown origin are masked too |
+| Inference blocking | When masking is configured, queries that use a masked column to filter, join, group, order, partition or deduplicate rows (`WHERE`, `HAVING`, `JOIN`, `GROUP BY`, `ORDER BY`, window specifications, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, also through aliases, subqueries, CTEs and views) are rejected, because they could reveal masked values |
 | Read-only connection | Demo connections use an H2 user with `SELECT` only; IBM i connections use JT400 `access=read only` |
 | Audit log | One JSON line per tool call (outcome, SQL, rows, duration) to stderr or a file |
 | Named queries | Curated SQL tools in YAML with typed parameters bound via `PreparedStatement` |
