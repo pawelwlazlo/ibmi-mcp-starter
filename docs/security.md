@@ -25,22 +25,39 @@
    views to the base columns it is computed from, and it is masked when any of those source columns
    matches a pattern. Result columns whose origin cannot be determined are masked as well
    (fail-safe).
-7. **Audit log.** Every tool call writes a JSON line with timestamp, tool, outcome (`ok`, `rejected`,
+7. **Inference blocking for masked columns.** Masking hides values in results, but a query could
+   still probe them without returning them, for example `WHERE EMAIL LIKE 'a%'`, `ORDER BY EMAIL`
+   or a join on a masked column. When masking patterns are configured, `run_query` and named queries
+   are analyzed before execution and rejected when a masked column (or a column of unknown origin)
+   is used in `WHERE`, `HAVING`, `QUALIFY`, `JOIN ... ON`, `JOIN ... USING`, `NATURAL JOIN`,
+   `GROUP BY`, `ORDER BY`, a window specification (`OVER`, `WINDOW`), an aggregate `FILTER`,
+   `SELECT DISTINCT`, `COUNT(DISTINCT ...)`, `UNION` without `ALL`, `INTERSECT` or `EXCEPT`.
+   The check follows aliases, ordinal positions in `ORDER BY`/`GROUP BY`, derived tables, CTEs,
+   subqueries (including correlated references to renamed outer columns), table column lists and
+   views, including filters inside view definitions. If the statement or a view definition cannot be
+   analyzed, the query is rejected (fail-safe). Masked columns can still be selected; they are
+   returned as `***`. Rejections are audited with outcome `rejected`.
+8. **Audit log.** Every tool call writes a JSON line with timestamp, tool, outcome (`ok`, `rejected`,
    `error`, `timeout`, `not_found`), SQL, row count and duration.
-8. **Secrets.** IBM i credentials come only from environment variables and are never logged; the
+9. **Secrets.** IBM i credentials come only from environment variables and are never logged; the
    configuration's string representation masks the password.
 
 ## Known limitations
 
 - The guard is lexical, not a full Db2 parser. It is intentionally strict and may reject some valid
   read-only queries (for example queries containing comments).
-- Masking hides values in the result, not the fact that a sensitive column exists. Filters, join
-  conditions and `ORDER BY` on a masked column can still reveal information about its values
-  (for example by probing `WHERE EMAIL LIKE 'a%'` or by the order of returned rows). Use named
-  queries for routine questions and restrict highly sensitive columns with column-level authority.
+- Inference blocking is based on the same token-based lineage analysis as masking. It is deliberately
+  conservative: a query that only mentions a masked column in a filter-like construct is rejected
+  even when the use would be harmless, and queries that use unusual syntax the analyzer does not
+  understand are rejected while masking is configured.
+- Inference blocking does not hide statistical properties that follow from allowed results, for
+  example counts of rows grouped by non-masked columns, and it does not prevent timing differences.
+- `ORDER BY` on a masked column is rejected even when the masked column is selected, so clients
+  cannot ask for rows sorted by masked values.
 - View lineage depends on reading the view definition from the catalog (H2 `INFORMATION_SCHEMA.VIEWS`
   in demo mode, `QSYS2.SYSVIEWS` on IBM i). If the definition cannot be read or parsed, every column
-  read from that view is masked.
+  read from that view is masked and, when masking is configured, queries that read the view are
+  rejected.
 - Table functions, `UNNEST` and other sources whose output columns are not known are treated as
   unknown origin, so their result columns are masked.
 - If a statement cannot be analyzed or its analyzed output shape does not match the JDBC result,

@@ -57,6 +57,10 @@ SELECT o.ORDER_ID, c.NAME AS CUSTOMER_NAME, c.CITY, o.ORDER_DATE, o.STATUS, o.TO
 FROM DEMOAPP.ORDERS o
 JOIN DEMOAPP.CUSTOMERS c ON c.CUSTOMER_ID = o.CUSTOMER_ID;
 
+-- View that filters on a sensitive column without returning it, to demonstrate inference blocking.
+CREATE VIEW DEMOAPP.CUSTOMERS_WITH_PL_EMAIL AS
+SELECT CUSTOMER_ID, NAME FROM DEMOAPP.CUSTOMERS WHERE EMAIL LIKE '%.pl';
+
 -- View that renames sensitive columns, to demonstrate lineage-based masking.
 CREATE VIEW DEMOAPP.CUSTOMER_CONTACTS AS
 SELECT CUSTOMER_ID, NAME, EMAIL AS CONTACT, PHONE AS TEL

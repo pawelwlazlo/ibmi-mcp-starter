@@ -239,6 +239,15 @@ public final class QueryService {
 
     private Map<String, Object> execute(String tool, String sql, List<Object> params, int maxRows, long start, String auditSql) {
         try (Connection c = db.connect(); PreparedStatement ps = c.prepareStatement(sql)) {
+            if (!maskPatterns.isEmpty()) {
+                String violation = ColumnLineage.inferenceViolation(c, db.mode(), sql, this::isMasked);
+                if (violation != null) {
+                    audit.write(tool, "rejected", auditSql, null, false, ms(start), "masked column inference: " + violation);
+                    throw new ToolException("Query rejected: " + violation
+                            + ". Masked columns may only be returned (as " + MASK + "), not used to filter, join,"
+                            + " group, order or compare rows, because that can reveal their values.");
+                }
+            }
             ps.setQueryTimeout(config.queryTimeoutSeconds());
             ps.setMaxRows(maxRows + 1);
             for (int i = 0; i < params.size(); i++) {
